@@ -30,8 +30,11 @@ class MiniHudBar(QWidget):
         super().__init__(None)
         self._drag_pos: QPoint | None = None
         self._affinity_applied = False
-        self._is_running = False
+        self._is_running: bool | None = None
         self._overlay_hidden = False
+        self._last_metric_text = "Sẵn sàng"
+        self._bg_color = QColor(20, 20, 23, 240)
+        self._border_pen = QPen(QColor(BORDER_SUBTLE), 1.0)
 
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
@@ -51,6 +54,7 @@ class MiniHudBar(QWidget):
         layout.addWidget(self.lbl_dot)
 
         self.lbl_metric = QLabel("Sẵn sàng")
+        self.lbl_metric.setMinimumWidth(96)
         self.lbl_metric.setStyleSheet(
             f"color: {TEXT_PRIMARY}; font-family: '{FONT_MONO}'; font-size: 11px; "
             f"font-weight: 500; background: transparent; padding-right: 6px;"
@@ -111,26 +115,41 @@ class MiniHudBar(QWidget):
         if not self._affinity_applied:
             self._affinity_applied = exclude_from_capture(int(self.winId()))
 
+    def _adjust_width_if_needed(self) -> None:
+        """Resize top-level pill only when text would clip or shrinks significantly (avoids DWM churn)."""
+        target_w = self.sizeHint().width()
+        cur_w = self.width()
+        if target_w > cur_w or (cur_w - target_w) > 28:
+            self.resize(target_w, self.height())
+
     def set_running(self, running: bool) -> None:
-        self._is_running = running
-        color = SEMANTIC_OK if running else TEXT_MUTED
-        self.lbl_dot.setStyleSheet(f"background-color: {color}; border-radius: 4px;")
-        self.btn_run.setIcon(
-            get_icon("stop" if running else "play", TEXT_PRIMARY, 14)
-        )
-        if not running:
+        if self._is_running != running:
+            self._is_running = running
+            color = SEMANTIC_OK if running else TEXT_MUTED
+            self.lbl_dot.setStyleSheet(f"background-color: {color}; border-radius: 4px;")
+            self.btn_run.setIcon(
+                get_icon("stop" if running else "play", TEXT_PRIMARY, 14)
+            )
+        if not running and self._last_metric_text != "Đã dừng":
+            self._last_metric_text = "Đã dừng"
             self.lbl_metric.setText("Đã dừng")
-            self.adjustSize()
+            self._adjust_width_if_needed()
 
     def set_overlay_hidden(self, hidden: bool) -> None:
+        if self._overlay_hidden == hidden:
+            return
         self._overlay_hidden = hidden
         self.btn_eye.setIcon(
             get_icon("eye_off" if hidden else "eye", TEXT_SECONDARY, 14)
         )
 
     def update_latency(self, total_ms: int, mode_label: str) -> None:
-        self.lbl_metric.setText(f"{total_ms} ms  {mode_label}")
-        self.adjustSize()
+        text = f"{total_ms} ms  {mode_label}"
+        if text == self._last_metric_text:
+            return
+        self._last_metric_text = text
+        self.lbl_metric.setText(text)
+        self._adjust_width_if_needed()
 
     def mousePressEvent(self, event) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
@@ -148,7 +167,7 @@ class MiniHudBar(QWidget):
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         path = QPainterPath()
         path.addRoundedRect(0.5, 0.5, self.width() - 1.0, self.height() - 1.0, 20, 20)
-        p.fillPath(path, QColor(20, 20, 23, 240))
-        p.setPen(QPen(QColor(BORDER_SUBTLE), 1.0))
+        p.fillPath(path, self._bg_color)
+        p.setPen(self._border_pen)
         p.drawPath(path)
         p.end()

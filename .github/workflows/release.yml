@@ -9,12 +9,16 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v1.1.0)"
+        description: "Release tag (e.g. v1.2.0)"
         required: true
-        default: "v1.1.0"
+        default: "v1.2.0"
 
 permissions:
   contents: write
+
+concurrency:
+  group: release-windows-exe
+  cancel-in-progress: true
 
 jobs:
   build-windows:
@@ -43,7 +47,7 @@ jobs:
       - name: Prepare Release Notes
         shell: pwsh
         run: |
-          $tag = "v1.1.0"
+          $tag = "v1.2.0"
           if ("${{ github.ref_type }}" -eq "tag" -and "${{ github.ref_name }}") {
             $tag = "${{ github.ref_name }}"
           } elseif ("${{ github.event.inputs.tag }}") {
@@ -51,7 +55,7 @@ jobs:
           }
           "RELEASE_TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           @'
-          ## VH Translator v1.1.0 — Bản phát hành Windows (64-bit)
+          ## VH Translator v1.2.0 — Bản phát hành Windows (64-bit)
 
           Ứng dụng dịch màn hình game thời gian thực kiểu **WindowTranslator** dành cho Windows 10/11 (*made by Hưng*).
 
@@ -60,12 +64,20 @@ jobs:
           2. Đặt vào một thư mục riêng và mở trực tiếp (đã tích hợp sẵn Python, Visual C++ runtime và model đa font `PP-OCRv5`, không cần cài Python).
           3. Đặt game ở chế độ **Borderless Windowed** hoặc **Windowed**, chọn cửa sổ game hoặc khoanh vùng phụ đề rồi bấm **Bắt đầu dịch** (`Alt + T`).
 
-          ### Cải tiến nổi bật bản v1.1.0
-          - **Chia 2 luồng dịch (Tiered Routing)**: nút bấm 1–4 từ chạy thẳng luồng HTTP/2 nhanh (~45 ms), hội thoại dài đẩy lên AI.
-          - **SSE Streaming & Prompt gọn (< 75 token)**: đổ chữ trực tiếp lên lớp phủ cho cả Gemini và OpenAI/Groq/Cerebras/Ollama; sửa lỗi cắt cụt câu trên Gemini.
-          - **Cache 2 tầng với `rapidfuzz`**: tầng 1 hash (~0.01 ms) + tầng 2 so mờ C++ (≥ 93%, ~0.3 ms) bắt lỗi OCR lệch 1–2 ký tự.
-          - **Mặt nạ chữ chống nền 3D động (`< 0.2 ms`)**: loại bỏ hầu hết lượt OCR thừa khi sóng, mây, ánh sáng chuyển động phía sau phụ đề.
-          - **Pipeline Drop-Oldest 1 phần tử + Trigger chữ chạy thông minh + Hủy ngang (Preemptive Cancel)** + hiển thị đo độ trễ 4 khâu trực tiếp.
+          ### Cải tiến nổi bật bản v1.2.0
+          - **Tăng tốc phát hiện đổi khung hình 3–5×**: tối ưu mặt nạ chữ chống nền 3D động bằng AVX2/SIMD (tách mặt nạ nhanh **4.89×**, so sánh khung tĩnh nhanh **3.17–3.68×**) kết hợp cắt nhanh khung không đổi.
+          - **Tăng tốc OCR cục bộ 1.26× – 1.79×**:
+            - **Windows OCR (`GRAY8` trực tiếp)**: truyền thẳng vào `SoftwareBitmap` giúp **Windows Nhanh** tăng **1.35×** và **Windows + Tăng nét** tăng **1.79×**.
+            - **PP-OCRv5 Đa font**: tăng **1.26×** nhờ nạp ấm model lúc khởi động, tối ưu `rec_batch_num=1` và tiền xử lý `cv2.dnn.blobFromImage`; lọc nhiễu HUD theo tỷ lệ & gộp đoạn chuẩn thứ tự đọc.
+          - **Cache bất đồng bộ, so mờ nhanh hơn & gộp request trùng**:
+            - Ghi `translation_cache.json` chạy nền bất đồng bộ — không còn chặn luồng dịch trên hot path.
+            - Cache tầng 2 (`rapidfuzz` `Indel.distance`) nhanh hơn **2.75×** khi khớp và **74×** khi gặp lại miss.
+            - Gộp yêu cầu trùng đang chạy (**in-flight coalescing**) tránh gọi trùng API, tối ưu chia gói Google Translate theo độ dài & tự tách dự phòng khi lỗi từng cụm.
+          - **Pipeline mượt hơn & hiển thị tức thì**:
+            - **Tái sử dụng phiên (`session_reuse`) tăng dần**: hiển thị ngay các cụm chữ đã dịch trước khi chờ mạng và chỉ gửi dịch dòng thoại mới.
+            - **Hybrid Fast Preview song song LLM**: chạy song song bản xem nhanh HTTP/2 và bản dịch AI (SSE Streaming, tự lọc phần `thought`) với đo TTFT chính xác.
+            - **Chế độ máy yếu (Low-Spec) & Tự giãn nhịp quét (Adaptive Idle Poll)**: tối ưu CPU/RAM/iGPU khi chơi game trên máy cấu hình thấp.
+          - **Sửa lỗi & tinh gọn gói `.exe`**: sửa lỗi quét OCR kép khi khởi động/ép quét, sửa lỗi nhấp nháy mất lớp phủ khi chữ chạy (typewriter), sửa lỗi ghi nhớ sai bản chưa dịch, lỗi cache rỗng, lỗi khóa cứng mã lỗi API 401/403/404 và loại bỏ plugin/DLL thừa giúp file `.exe` gọn nhẹ hơn.
           '@ | Set-Content -Path release_notes.md -Encoding utf8
 
       - name: Publish GitHub Release

@@ -15,9 +15,17 @@ class RegionSelector(QWidget):
 
     def __init__(self) -> None:
         super().__init__(None)
+        self._bg = None
         self._start: QPoint | None = None
         self._end: QPoint | None = None
         self._dragging = False
+        self._dim_color = QColor(10, 10, 12, 130)
+        self._text_color = QColor(TEXT_PRIMARY)
+        self._accent = QColor(ACCENT)
+        self._accent_fill = QColor(self._accent.red(), self._accent.green(), self._accent.blue(), 22)
+        self._accent_pen = QPen(self._accent, 1.5)
+        self._hint_font = QFont(FONT_BODY, 12, QFont.Weight.Medium)
+        self._badge_font = QFont(FONT_MONO, 10, QFont.Weight.Medium)
 
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
@@ -25,12 +33,21 @@ class RegionSelector(QWidget):
             | Qt.WindowType.Tool
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
         self.setCursor(Qt.CursorShape.CrossCursor)
 
         virtual_rect = QRect()
         for screen in QGuiApplication.screens():
             virtual_rect = virtual_rect.united(screen.geometry())
         self.setGeometry(virtual_rect)
+
+    def closeEvent(self, event) -> None:
+        # Release any backing pixmap/state immediately on close to reclaim fullscreen RAM
+        self._bg = None
+        self._start = None
+        self._end = None
+        self.deleteLater()
+        super().closeEvent(event)
 
     def keyPressEvent(self, event) -> None:
         if event.key() == Qt.Key.Key_Escape:
@@ -73,10 +90,10 @@ class RegionSelector(QWidget):
 
     def paintEvent(self, event) -> None:
         painter = QPainter(self)
-        painter.fillRect(self.rect(), QColor(10, 10, 12, 130))
+        painter.fillRect(self.rect(), self._dim_color)
 
-        painter.setFont(QFont(FONT_BODY, 12, QFont.Weight.Medium))
-        painter.setPen(QColor(TEXT_PRIMARY))
+        painter.setFont(self._hint_font)
+        painter.setPen(self._text_color)
         painter.drawText(
             self.rect().adjusted(0, 28, 0, 0),
             Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignHCenter,
@@ -89,15 +106,14 @@ class RegionSelector(QWidget):
             painter.fillRect(rect, Qt.GlobalColor.transparent)
             painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
 
-            accent = QColor(ACCENT)
-            painter.fillRect(rect, QColor(accent.red(), accent.green(), accent.blue(), 22))
-            painter.setPen(QPen(accent, 1.5))
+            painter.fillRect(rect, self._accent_fill)
+            painter.setPen(self._accent_pen)
             painter.drawRect(rect)
 
             label = f"{rect.width()} × {rect.height()}"
-            painter.setFont(QFont(FONT_MONO, 10, QFont.Weight.Medium))
+            painter.setFont(self._badge_font)
             badge_y = max(10, rect.top() - 24)
-            painter.setPen(accent)
+            painter.setPen(self._accent)
             painter.drawText(rect.left() + 4, badge_y + 16, label)
 
         painter.end()

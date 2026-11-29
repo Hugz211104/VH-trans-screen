@@ -5,12 +5,17 @@ from PyQt6.QtGui import QColor, QIcon, QPainter, QPainterPath, QPen, QPixmap
 
 from app.ui.tokens import ACCENT, BG_RAISED, BORDER_SUBTLE, TEXT_PRIMARY, TEXT_SECONDARY
 
-# Cached rendered icons by (name, color, size)
+# Cached rendered icons by (name, color, size) and app icons by size
 _ICON_CACHE: dict[tuple[str, str, int], QIcon] = {}
+_APP_ICON_CACHE: dict[int, QIcon] = {}
 
 
 def create_app_icon(size: int = 64) -> QIcon:
-    """Flat, crisp optical-frame brand mark (no gradient tile, no glow, no emoji)."""
+    """Flat, crisp optical-frame brand mark (cached per size; no gradient tile, no glow, no emoji)."""
+    cached = _APP_ICON_CACHE.get(size)
+    if cached is not None:
+        return cached
+
     pix = QPixmap(size, size)
     pix.fill(Qt.GlobalColor.transparent)
     p = QPainter(pix)
@@ -46,7 +51,9 @@ def create_app_icon(size: int = 64) -> QIcon:
     p.drawLine(QPointF(s * 0.38, s * 0.59), QPointF(s * 0.62, s * 0.59))
 
     p.end()
-    return QIcon(pix)
+    icon = QIcon(pix)
+    _APP_ICON_CACHE[size] = icon
+    return icon
 
 
 def get_icon(name: str, color: str = TEXT_SECONDARY, size: int = 16) -> QIcon:

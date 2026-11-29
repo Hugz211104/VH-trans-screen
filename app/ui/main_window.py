@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import time
 from dataclasses import replace
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
 from PyQt6.QtCore import QSize, Qt, QThread, QTimer, pyqtSignal
 from PyQt6.QtGui import QAction, QColor
@@ -34,7 +35,6 @@ from PyQt6.QtWidgets import (
 
 from app.config import AppConfig
 from app.hotkeys import GlobalHotkeyManager
-from app.ocr_engine import OcrBlock, get_available_ocr_languages
 from app.translator import MultiApiTranslator, TranslationCache, list_gemini_models_async
 from app.ui.icons import create_app_icon, get_icon
 from app.ui.mini_hud import MiniHudBar
@@ -72,7 +72,45 @@ from app.ui.tokens import (
 )
 from app.ui.widgets import EngineOptionRow, LiveOverlayPreview, ToggleSwitch
 from app.win_utils import list_visible_windows
-from app.worker import TranslationWorker
+
+if TYPE_CHECKING:
+    from app.worker import TranslationWorker
+
+
+def _get_available_ocr_languages() -> list[tuple[str, str]]:
+    """Query installed Windows OCR languages without importing heavy CV/ML modules at startup."""
+    seen: set[str] = set()
+    langs: list[tuple[str, str]] = []
+    try:
+        from winrt.windows.media.ocr import OcrEngine
+
+        for lang in OcrEngine.available_recognizer_languages:
+            langs.append((lang.language_tag, lang.display_name))
+            seen.add(lang.language_tag.lower())
+    except Exception:
+        pass
+    for tag, name in [
+        ("en-US", "English (United States)"),
+        ("ja", "Japanese (PP-OCRv5)"),
+        ("zh-Hans-CN", "Chinese Simplified (PP-OCRv5)"),
+        ("ko", "Korean (PP-OCRv5)"),
+    ]:
+        prefix = tag.split("-")[0].lower()
+        if not any(s.startswith(prefix) for s in seen):
+            langs.append((tag, name))
+            seen.add(tag.lower())
+    return langs
+
+
+def _detect_system_profile() -> tuple[int, float, bool]:
+    """Read (logical_cpus, total_ram_gb, is_low_spec) safely from app.win_utils."""
+    try:
+        from app.win_utils import get_system_profile
+
+        return get_system_profile()
+    except Exception:
+        cpus = os.cpu_count() or 4
+        return (cpus, 0.0, cpus <= 4)
 
 STYLESHEET = f"""
 QMainWindow, QWidget {{
@@ -850,7 +888,7 @@ class MainWindow(QMainWindow):
 
         self.cmb_ocr_lang = QComboBox()
         self.cmb_ocr_lang.setFixedHeight(36)
-        langs = get_available_ocr_languages()
+        langs = _get_available_ocr_languages()
         if langs:
             for tag, name in langs:
                 self.cmb_ocr_lang.addItem(f"{name} ({tag})", tag)
@@ -887,6 +925,58 @@ class MainWindow(QMainWindow):
         s_lay.addWidget(self.chk_merge_lines)
 
         lay.addWidget(card_s)
+
+        # Card 3: Low-spec PC / Laptop Optimization
+        card_hw, hw_lay = _make_card(
+            "Chế độ máy yếu / Laptop",
+            "Tối ưu luồng CPU, giảm tiêu thụ RAM và tiết kiệm pin khi chơi trên laptop hoặc iGPU",
+        )
+
+        cpus, ram_gb, is_low_spec = _detect_system_profile()
+        if ram_gb > 0:
+            ram_str = f"{ram_gb:.1f}".rstrip("0").rstrip(".")
+            hw_summary = f"Phần cứng: {cpus} luồng CPU · {ram_str} GB RAM"
+        else:
+            hw_summary = f"Phần cứng: {cpus} luồng CPU"
+        if is_low_spec:
+            hw_summary += " · Khuyên bật chế độ máy yếu"
+        self.lbl_hw_profile = QLabel(hw_summary)
+        self.lbl_hw_profile.setStyleSheet(
+            f"font-family: '{FONT_MONO}', 'Consolas'; font-size: 11px; color: {TEXT_MUTED};"
+        )
+        hw_lay.addWidget(self.lbl_hw_profile)
+
+        self.chk_low_spec = ToggleSwitch(
+            "Chế độ máy yếu / Laptop (giới hạn luồng CPU, giảm RAM, ưu tiên Windows OCR)"
+        )
+        self.chk_low_spec.toggled.connect(self._on_low_spec_toggled)
+        hw_lay.addWidget(self.chk_low_spec)
+
+        self.low_spec_preset_bar = QFrame()
+        self.low_spec_preset_bar.setProperty("class", "insetCard")
+        lp_lay = QHBoxLayout(self.low_spec_preset_bar)
+        lp_lay.setContentsMargins(12, 8, 12, 8)
+        lp_lay.setSpacing(12)
+        self.btn_apply_ultralight = QPushButton("  Áp dụng cấu hình siêu nhẹ")
+        self.btn_apply_ultralight.setFixedHeight(32)
+        self.btn_apply_ultralight.setIcon(get_icon("zap", ACCENT, 15))
+        self.btn_apply_ultralight.setIconSize(QSize(15, 15))
+        self.btn_apply_ultralight.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_apply_ultralight.clicked.connect(self._apply_ultralight_preset)
+        lbl_ultra_note = QLabel("Windows OCR · 640 px · 140 ms · tắt bóng chữ")
+        lbl_ultra_note.setProperty("class", "caption")
+        lp_lay.addWidget(self.btn_apply_ultralight)
+        lp_lay.addWidget(lbl_ultra_note, 1)
+        self.low_spec_preset_bar.setVisible(False)
+        hw_lay.addWidget(self.low_spec_preset_bar)
+
+        self.chk_adaptive_idle = ToggleSwitch(
+            "Tự giảm nhịp quét khi khung hình đứng yên (tiết kiệm CPU & pin)"
+        )
+        self.chk_adaptive_idle.toggled.connect(self._on_quick_setting_changed)
+        hw_lay.addWidget(self.chk_adaptive_idle)
+
+        lay.addWidget(card_hw)
         lay.addStretch()
         return page
 
@@ -1345,6 +1435,10 @@ class MainWindow(QMainWindow):
         self.sld_interval.setValue(max(50, min(1200, c.scan_interval_ms)))
         self.lbl_interval.setText(f"{self.sld_interval.value()} ms")
         self.chk_merge_lines.setChecked(c.merge_lines)
+        low_spec = bool(getattr(c, "low_spec_mode", False))
+        self.chk_low_spec.setChecked(low_spec)
+        self.low_spec_preset_bar.setVisible(low_spec)
+        self.chk_adaptive_idle.setChecked(bool(getattr(c, "adaptive_idle_poll", True)))
         self.chk_filter_hud.setChecked(c.filter_hud_noise)
         self.chk_text_mask_diff.setChecked(c.text_mask_diff)
         self.chk_show_mini_hud.setChecked(c.show_mini_hud)
@@ -1398,6 +1492,10 @@ class MainWindow(QMainWindow):
             c.ocr_max_width = int(ocr_max_w)
         c.scan_interval_ms = self.sld_interval.value()
         c.merge_lines = self.chk_merge_lines.isChecked()
+        if hasattr(c, "low_spec_mode"):
+            c.low_spec_mode = self.chk_low_spec.isChecked()
+        if hasattr(c, "adaptive_idle_poll"):
+            c.adaptive_idle_poll = self.chk_adaptive_idle.isChecked()
         c.filter_hud_noise = self.chk_filter_hud.isChecked()
         c.text_mask_diff = self.chk_text_mask_diff.isChecked()
         c.show_mini_hud = self.chk_show_mini_hud.isChecked()
@@ -1467,6 +1565,37 @@ class MainWindow(QMainWindow):
         if idx >= 0:
             self.cmb_ocr_res.setCurrentIndex(idx)
         self._save_ui_to_config()
+
+    def _on_low_spec_toggled(self, checked: bool) -> None:
+        self.low_spec_preset_bar.setVisible(checked)
+        if self._loading_ui:
+            return
+        if hasattr(self.config, "low_spec_mode"):
+            self.config.low_spec_mode = checked
+        self.live_preview.set_config(self.config)
+        self.overlay.update_config(self.config)
+        if self.worker and self.worker.isRunning():
+            self._save_ui_to_config()
+
+    def _apply_ultralight_preset(self) -> None:
+        self._loading_ui = True
+        try:
+            self.chk_low_spec.setChecked(True)
+            self.low_spec_preset_bar.setVisible(True)
+            self.btn_ocr_win_fast.setChecked(True)
+            self._update_ocr_engine_hint()
+            idx = self.cmb_ocr_res.findData(640)
+            if idx >= 0:
+                self.cmb_ocr_res.setCurrentIndex(idx)
+            self.sld_interval.setValue(140)
+            self.lbl_interval.setText("140 ms")
+            self.chk_text_shadow.setChecked(False)
+            self.chk_adaptive_idle.setChecked(True)
+            self.chk_text_mask_diff.setChecked(True)
+        finally:
+            self._loading_ui = False
+        self._save_ui_to_config()
+        self.lbl_status.setText("Đã áp dụng cấu hình siêu nhẹ cho máy yếu / Laptop")
 
     def _select_provider(self, provider_id: str) -> None:
         if provider_id not in self._engine_rows:
@@ -1561,13 +1690,29 @@ class MainWindow(QMainWindow):
         self.hide()
         QTimer.singleShot(180, self._launch_region_selector)
 
+    def _clear_region_selector(self) -> None:
+        sel = self.region_selector
+        self.region_selector = None
+        if sel is not None:
+            try:
+                sel.close()
+                sel.deleteLater()
+            except RuntimeError:
+                pass
+
     def _launch_region_selector(self) -> None:
+        self._clear_region_selector()
         self.region_selector = RegionSelector()
         self.region_selector.region_selected.connect(self._on_region_selected)
-        self.region_selector.cancelled.connect(self.showNormal)
+        self.region_selector.cancelled.connect(self._on_region_cancelled)
         self.region_selector.show()
 
+    def _on_region_cancelled(self) -> None:
+        self._clear_region_selector()
+        self.showNormal()
+
     def _on_region_selected(self, x: int, y: int, w: int, h: int) -> None:
+        self._clear_region_selector()
         self.config.region = [x, y, w, h]
         self.btn_mode_region.setChecked(True)
         self.lbl_region.setText(f"{x}, {y}  —  {w} × {h}")
@@ -1622,6 +1767,8 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Lỗi kết nối API", msg)
 
     def _show_preview(self) -> None:
+        from app.ocr_engine import OcrBlock
+
         self._save_ui_to_config()
         screen = QApplication.primaryScreen()
         dpr = screen.devicePixelRatio() if screen else 1.0
@@ -1680,7 +1827,7 @@ class MainWindow(QMainWindow):
         """Stop a QThread safely without ever GC-destroying a still-running thread."""
         if thread is None:
             return
-        if isinstance(thread, TranslationWorker):
+        if hasattr(thread, "stop") and hasattr(thread, "blocks_ready"):
             thread.stop()
             for sig in (
                 thread.blocks_ready,
@@ -1730,6 +1877,8 @@ class MainWindow(QMainWindow):
         self.overlay.set_user_hidden(False)
         self.btn_toggle_overlay.setIcon(get_icon("eye", TEXT_SECONDARY, 16))
         self.mini_hud.set_overlay_hidden(False)
+
+        from app.worker import TranslationWorker
 
         self.worker = TranslationWorker(cfg, self.cache, target_hwnd=hwnd, one_shot=False)
         self.worker.blocks_ready.connect(self._on_blocks_ready)
@@ -1800,6 +1949,8 @@ class MainWindow(QMainWindow):
         cfg = self._save_ui_to_config()
         hwnd = self._selected_hwnd()
         self.overlay.set_user_hidden(False)
+        from app.worker import TranslationWorker
+
         self.oneshot_worker = TranslationWorker(cfg, self.cache, target_hwnd=hwnd, one_shot=True)
         self.oneshot_worker.blocks_ready.connect(self._on_blocks_ready)
         self.oneshot_worker.overlay_geometry_changed.connect(self.overlay.set_physical_geometry)
@@ -1913,6 +2064,7 @@ class MainWindow(QMainWindow):
                 t.wait(1500)
         if self._hotkey_listener:
             self._hotkey_listener.stop()
+        self._clear_region_selector()
         self.mini_hud.close()
         self.overlay.close()
         self.tray.hide()

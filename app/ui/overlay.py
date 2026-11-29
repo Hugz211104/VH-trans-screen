@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
 from PyQt6.QtCore import QRect, QRectF, Qt
 from PyQt6.QtGui import (
@@ -15,8 +15,12 @@ from PyQt6.QtGui import (
 from PyQt6.QtWidgets import QWidget
 
 from app.config import AppConfig
-from app.ocr_engine import OcrBlock
 from app.win_utils import exclude_from_capture, make_overlay_clickthrough
+
+if TYPE_CHECKING:
+    from app.ocr_engine import OcrBlock
+
+_FIT_CACHE_MAX = 256
 
 
 def physical_rect_to_logical(rect: tuple[int, int, int, int]) -> QRect:
@@ -58,8 +62,12 @@ class TranslationOverlay(QWidget):
         self._blocks: list[OcrBlock] = []
         self._blocks_sig: tuple = ()
         self._layout: Optional[list] = None
-        # Position-invariant font fit cache: (text, w_bucket, h_bucket, max_w_b, max_h_b, lines) -> (QFont, fit_w, fit_h)
+        # Position-invariant font fit cache (capped at 256 entries for low-RAM laptops)
         self._fit_cache: dict[tuple, tuple[QFont, float, float]] = {}
+        # Physical -> logical rect cache (avoids repeated QGuiApplication.screens() scans)
+        self._last_phys_rect: Optional[tuple[int, int, int, int]] = None
+        self._last_logical_rect: Optional[QRect] = None
+        self._connected_screens: set[int] = set()
         self._user_hidden = False
         self._affinity_applied = False
 
@@ -73,6 +81,50 @@ class TranslationOverlay(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self._bind_screen_signals()
+
+    def _bind_screen_signals(self) -> None:
+        """Invalidate physical->logical rect cache whenever display geometry or DPI changes."""
+        gui_app = QGuiApplication.instance()
+        if not isinstance(gui_app, QGuiApplication):
+            return
+        try:
+            gui_app.screenAdded.connect(self._on_screen_added)
+            gui_app.screenRemoved.connect(self._invalidate_rect_cache)
+            gui_app.primaryScreenChanged.connect(self._invalidate_rect_cache)
+            for screen in gui_app.screens():
+                self._connect_screen(screen)
+        except Exception:
+            pass
+
+    def _connect_screen(self, screen) -> None:
+        if screen is None:
+            return
+        sid = id(screen)
+        if sid in self._connected_screens:
+            return
+        self._connected_screens.add(sid)
+        try:
+            screen.geometryChanged.connect(self._invalidate_rect_cache)
+            screen.logicalDotsPerInchChanged.connect(self._invalidate_rect_cache)
+        except Exception:
+            pass
+
+    def _on_screen_added(self, screen) -> None:
+        self._invalidate_rect_cache()
+        self._connect_screen(screen)
+
+    def _invalidate_rect_cache(self, *_args) -> None:
+        self._last_phys_rect = None
+        self._last_logical_rect = None
+
+    def _to_logical_rect(self, rect: tuple[int, int, int, int]) -> QRect:
+        if self._last_phys_rect == rect and self._last_logical_rect is not None:
+            return self._last_logical_rect
+        logical = physical_rect_to_logical(rect)
+        self._last_phys_rect = rect
+        self._last_logical_rect = logical
+        return logical
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
@@ -108,7 +160,7 @@ class TranslationOverlay(QWidget):
         if rect is None or not visible or self._user_hidden:
             self.hide()
             return
-        logical = physical_rect_to_logical(rect)
+        logical = self._to_logical_rect(rect)
         if self.geometry() != logical:
             self.setGeometry(logical)
         if not self.isVisible():
@@ -125,7 +177,7 @@ class TranslationOverlay(QWidget):
         self, rect: tuple[int, int, int, int], blocks: list[OcrBlock]
     ) -> None:
         if not self._user_hidden:
-            logical = physical_rect_to_logical(rect)
+            logical = self._to_logical_rect(rect)
             if self.geometry() != logical:
                 self.setGeometry(logical)
             if not self.isVisible():
@@ -139,6 +191,8 @@ class TranslationOverlay(QWidget):
         self.update()
 
     def clear_blocks(self) -> None:
+        if not self._blocks and not self._blocks_sig and self._layout is None:
+            return
         self._blocks = []
         self._blocks_sig = ()
         self._layout = None
@@ -216,8 +270,8 @@ class TranslationOverlay(QWidget):
             needed_h = min(max_h, max(box_h, br.height() + pad_y * 2 + 2))
             fit_w, fit_h = needed_w, needed_h
 
-        if len(self._fit_cache) > 600:
-            self._fit_cache.clear()
+        if len(self._fit_cache) >= _FIT_CACHE_MAX:
+            self._fit_cache.pop(next(iter(self._fit_cache)))
         res = (font, fit_w, fit_h)
         self._fit_cache[key] = res
         return res
@@ -326,6 +380,10 @@ class TranslationOverlay(QWidget):
         # Eliminate any remaining pixel overlap between touching boxes
         self._resolve_remaining_overlaps(draw_rects, gap=2.0)
 
+        low_spec = bool(getattr(cfg, "low_spec_mode", False))
+        use_flat_rect = low_spec or radius <= 0.0
+        use_shadow = bool(cfg.text_shadow) and not low_spec
+
         layout = []
         for (block, text, _raw_box), draw_box, (fit_w, fit_h), font in zip(
             items, draw_rects, fitted_sizes, fonts
@@ -344,9 +402,13 @@ class TranslationOverlay(QWidget):
                     pad_x, pad_y, block.line_count,
                 )
 
-            eff_radius = min(radius, draw_box.height() * 0.35)
-            path = QPainterPath()
-            path.addRoundedRect(draw_box, eff_radius, eff_radius)
+            if use_flat_rect:
+                path = None
+            else:
+                eff_radius = min(radius, draw_box.height() * 0.35)
+                path = QPainterPath()
+                path.addRoundedRect(draw_box, eff_radius, eff_radius)
+
             border_pen = (
                 QPen(QColor(fg_color.red(), fg_color.green(), fg_color.blue(), 60), 1.0)
                 if cfg.show_border
@@ -355,11 +417,11 @@ class TranslationOverlay(QWidget):
             text_rect = draw_box.adjusted(pad_x, pad_y * 0.5, -pad_x, -pad_y * 0.5)
             shadow_col = (
                 (QColor(0, 0, 0, 170) if fg_color.lightness() > 120 else QColor(255, 255, 255, 110))
-                if cfg.text_shadow
+                if use_shadow
                 else None
             )
             shadow_rect = text_rect.translated(1.0, 1.0) if shadow_col is not None else None
-            layout.append((path, bg_color, border_pen, fg_color, font, text_rect, shadow_col, shadow_rect, text))
+            layout.append((path, draw_box, bg_color, border_pen, fg_color, font, text_rect, shadow_col, shadow_rect, text))
         return layout
 
     def paintEvent(self, event) -> None:
@@ -368,18 +430,26 @@ class TranslationOverlay(QWidget):
         if self._layout is None:
             self._layout = self._build_layout()
 
+        low_spec = bool(getattr(self._config, "low_spec_mode", False))
         painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        # Skip path/border antialiasing on low-spec iGPUs while keeping crisp TextAntialiasing
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, not low_spec)
         painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
         flags = int(
             Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter | Qt.TextFlag.TextWordWrap
         )
 
-        for path, bg_color, border_pen, fg_color, font, text_rect, shadow_col, shadow_rect, text in self._layout:
-            painter.fillPath(path, bg_color)
-            if border_pen is not None:
-                painter.setPen(border_pen)
-                painter.drawPath(path)
+        for path, draw_box, bg_color, border_pen, fg_color, font, text_rect, shadow_col, shadow_rect, text in self._layout:
+            if path is not None:
+                painter.fillPath(path, bg_color)
+                if border_pen is not None:
+                    painter.setPen(border_pen)
+                    painter.drawPath(path)
+            else:
+                painter.fillRect(draw_box, bg_color)
+                if border_pen is not None:
+                    painter.setPen(border_pen)
+                    painter.drawRect(draw_box)
             painter.setFont(font)
             if shadow_col is not None and shadow_rect is not None:
                 painter.setPen(shadow_col)

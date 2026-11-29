@@ -282,6 +282,7 @@ class LiveOverlayPreview(QWidget):
             | Qt.TextFlag.TextWordWrap
         )
 
+        low_spec = bool(getattr(cfg, "low_spec_mode", False))
         for box, text, adaptive_rgb, adaptive_fg in samples:
             if cfg.adaptive_bg:
                 bg = QColor(*adaptive_rgb, cfg.bg_opacity)
@@ -290,16 +291,22 @@ class LiveOverlayPreview(QWidget):
                 bg = QColor(custom_bg.red(), custom_bg.green(), custom_bg.blue(), cfg.bg_opacity)
                 fg = custom_fg
 
-            path = QPainterPath()
-            path.addRoundedRect(box, radius, radius)
-            p.fillPath(path, bg)
-            if cfg.show_border:
-                p.setPen(QPen(QColor(fg.red(), fg.green(), fg.blue(), 46), 1.0))
-                p.drawPath(path)
+            if low_spec or radius <= 0.0:
+                p.fillRect(box, bg)
+                if cfg.show_border:
+                    p.setPen(QPen(QColor(fg.red(), fg.green(), fg.blue(), 46), 1.0))
+                    p.drawRect(box)
+            else:
+                path = QPainterPath()
+                path.addRoundedRect(box, radius, radius)
+                p.fillPath(path, bg)
+                if cfg.show_border:
+                    p.setPen(QPen(QColor(fg.red(), fg.green(), fg.blue(), 46), 1.0))
+                    p.drawPath(path)
 
             p.setFont(font)
             text_rect = box.adjusted(pad + 4, pad * 0.4, -(pad + 4), -pad * 0.4)
-            if cfg.text_shadow:
+            if cfg.text_shadow and not low_spec:
                 sh = QColor(0, 0, 0, 170) if fg.lightness() > 120 else QColor(255, 255, 255, 110)
                 p.setPen(sh)
                 p.drawText(text_rect.translated(1.0, 1.0), flags, text)

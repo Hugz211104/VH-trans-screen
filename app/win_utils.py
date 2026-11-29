@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import ctypes
+import os
 from ctypes import wintypes
+from functools import lru_cache
 from typing import Optional
 
-user32 = ctypes.windll.user32
-dwmapi = ctypes.windll.dwmapi
+# Use dedicated WinDLL instances so explicit argtypes/restype never collide with other libraries
+user32 = ctypes.WinDLL("user32", use_last_error=True)
+dwmapi = ctypes.WinDLL("dwmapi")
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 
 GWL_EXSTYLE = -20
@@ -33,6 +36,22 @@ class RECT(ctypes.Structure):
     ]
 
 
+class MEMORYSTATUSEX(ctypes.Structure):
+    _fields_ = [
+        ("dwLength", wintypes.DWORD),
+        ("dwMemoryLoad", wintypes.DWORD),
+        ("ullTotalPhys", ctypes.c_uint64),
+        ("ullAvailPhys", ctypes.c_uint64),
+        ("ullTotalPageFile", ctypes.c_uint64),
+        ("ullAvailPageFile", ctypes.c_uint64),
+        ("ullTotalVirtual", ctypes.c_uint64),
+        ("ullAvailVirtual", ctypes.c_uint64),
+        ("ullAvailExtendedVirtual", ctypes.c_uint64),
+    ]
+
+
+_WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
 # Explicit 64-bit safe Win32 signatures (prevents 32-bit int overflow on high HWNDs)
 GetWindowLongPtrW = getattr(user32, "GetWindowLongPtrW", user32.GetWindowLongW)
 SetWindowLongPtrW = getattr(user32, "SetWindowLongPtrW", user32.SetWindowLongW)
@@ -41,6 +60,8 @@ GetWindowLongPtrW.restype = ctypes.c_ssize_t
 SetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t]
 SetWindowLongPtrW.restype = ctypes.c_ssize_t
 
+user32.EnumWindows.argtypes = [_WNDENUMPROC, wintypes.LPARAM]
+user32.EnumWindows.restype = wintypes.BOOL
 user32.SetWindowDisplayAffinity.argtypes = [wintypes.HWND, wintypes.DWORD]
 user32.SetWindowDisplayAffinity.restype = wintypes.BOOL
 user32.IsWindow.argtypes = [wintypes.HWND]
@@ -80,6 +101,22 @@ kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWS
 kernel32.CreateMutexW.restype = wintypes.HANDLE
 kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
 kernel32.CloseHandle.restype = wintypes.BOOL
+kernel32.GlobalMemoryStatusEx.argtypes = [ctypes.POINTER(MEMORYSTATUSEX)]
+kernel32.GlobalMemoryStatusEx.restype = wintypes.BOOL
+
+
+@lru_cache(maxsize=1)
+def get_system_profile() -> tuple[int, float, bool]:
+    """Return (logical_cpus, total_ram_gb, is_low_spec). is_low_spec is True when cpus <= 4 or ram_gb <= 8.5."""
+    cpus = max(1, int(os.cpu_count() or 2))
+    mem = MEMORYSTATUSEX()
+    mem.dwLength = ctypes.sizeof(mem)
+    if kernel32.GlobalMemoryStatusEx(ctypes.byref(mem)) and mem.ullTotalPhys > 0:
+        ram_gb = round(mem.ullTotalPhys / (1024 ** 3), 2)
+    else:
+        ram_gb = 8.0
+    is_low_spec = (cpus <= 4) or (ram_gb <= 8.5)
+    return (cpus, ram_gb, is_low_spec)
 
 
 def acquire_single_instance(
@@ -102,8 +139,9 @@ def acquire_single_instance(
     return int(handle)
 
 
-def _is_window_cloaked(hwnd: int) -> bool:
-    cloaked = ctypes.c_int(0)
+def _is_window_cloaked(hwnd: int, _cloaked: Optional[ctypes.c_int] = None) -> bool:
+    cloaked = _cloaked if _cloaked is not None else ctypes.c_int(0)
+    cloaked.value = 0
     res = dwmapi.DwmGetWindowAttribute(
         wintypes.HWND(hwnd),
         wintypes.DWORD(DWMWA_CLOAKED),
@@ -117,14 +155,22 @@ def list_visible_windows(exclude_hwnds: Optional[set[int]] = None) -> list[tuple
     """Return list of (hwnd, title) for visible top-level application windows."""
     excluded = exclude_hwnds or set()
     results: list[tuple[int, str]] = []
+    # Reuse scratch ctypes structs/buffer across all enumerated HWNDs to cut allocations
+    rect = RECT()
+    cloaked = ctypes.c_int(0)
+    title_buf = ctypes.create_unicode_buffer(256)
+    title_buf_cap = 256
 
-    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
-    def enum_proc(hwnd, _lparam):
-        if not hwnd or int(hwnd) in excluded:
+    def _cb(hwnd, _lparam):
+        nonlocal title_buf, title_buf_cap
+        if not hwnd:
+            return True
+        ihwnd = int(hwnd)
+        if ihwnd in excluded:
             return True
         if not user32.IsWindowVisible(hwnd):
             return True
-        if _is_window_cloaked(int(hwnd)):
+        if _is_window_cloaked(ihwnd, cloaked):
             return True
         ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE)
         if ex_style & WS_EX_TOOLWINDOW:
@@ -132,18 +178,21 @@ def list_visible_windows(exclude_hwnds: Optional[set[int]] = None) -> list[tuple
         length = user32.GetWindowTextLengthW(hwnd)
         if length <= 0:
             return True
-        buf = ctypes.create_unicode_buffer(length + 1)
-        user32.GetWindowTextW(hwnd, buf, length + 1)
-        title = buf.value.strip()
+        needed = length + 1
+        if needed > title_buf_cap:
+            title_buf = ctypes.create_unicode_buffer(needed)
+            title_buf_cap = needed
+        user32.GetWindowTextW(hwnd, title_buf, needed)
+        title = title_buf.value.strip()
         if not title:
             return True
-        rect = RECT()
         if user32.GetWindowRect(hwnd, ctypes.byref(rect)):
             if (rect.right - rect.left) < 50 or (rect.bottom - rect.top) < 50:
                 return True
-        results.append((int(hwnd), title))
+        results.append((ihwnd, title))
         return True
 
+    enum_proc = _WNDENUMPROC(_cb)
     user32.EnumWindows(enum_proc, 0)
     results.sort(key=lambda item: item[1].lower())
     return results
@@ -152,6 +201,22 @@ def list_visible_windows(exclude_hwnds: Optional[set[int]] = None) -> list[tuple
 def find_window_by_title(title: str) -> Optional[int]:
     if not title:
         return None
+    # O(1) fast path for exact window title (avoids enumerating all desktop windows when polling)
+    direct = user32.FindWindowW(None, title)
+    if direct:
+        ihwnd = int(direct)
+        if (
+            user32.IsWindowVisible(direct)
+            and not _is_window_cloaked(ihwnd)
+            and not (GetWindowLongPtrW(direct, GWL_EXSTYLE) & WS_EX_TOOLWINDOW)
+        ):
+            rect = RECT()
+            if (
+                not user32.GetWindowRect(direct, ctypes.byref(rect))
+                or ((rect.right - rect.left) >= 50 and (rect.bottom - rect.top) >= 50)
+            ):
+                return ihwnd
+
     windows = list_visible_windows()
     for hwnd, wtitle in windows:
         if wtitle == title:

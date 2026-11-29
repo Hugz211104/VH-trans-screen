@@ -117,7 +117,17 @@ hiddenimports = [
 
 datas += collect_data_files('certifi')
 binaries += collect_dynamic_libs('onnxruntime')
-hiddenimports += collect_submodules('rapidocr')
+_RAPID_SKIP_PREFIXES = (
+    'rapidocr.inference_engine.pytorch',
+    'rapidocr.inference_engine.paddle',
+    'rapidocr.inference_engine.openvino',
+    'rapidocr.inference_engine.tensorrt',
+    'rapidocr.inference_engine.mnn',
+)
+hiddenimports += collect_submodules(
+    'rapidocr',
+    filter=lambda name: not name.startswith(_RAPID_SKIP_PREFIXES),
+)
 
 tmp_ret = collect_all('winrt')
 datas += tmp_ret[0]
@@ -135,16 +145,31 @@ a = Analysis(
     runtime_hooks=[],
     excludes=[
         'pynput', 'torch', 'paddle', 'openvino', 'matplotlib', 'scipy',
-        'PyQt6.QtQml', 'PyQt6.QtQuick', 'PyQt6.QtMultimedia', 'PyQt6.QtSql',
-        'PyQt6.QtTest', 'PyQt6.QtBluetooth', 'PyQt6.QtDesigner', 'PyQt6.QtHelp',
+        'setuptools', 'pkg_resources', 'pip', 'wheel', 'distutils',
+        'unittest', 'doctest', 'pydoc', 'pydoc_data', 'lib2to3',
+        'pdb', 'bdb', 'cProfile', 'profile', 'pstats',
+        'xmlrpc', 'ftplib', 'imaplib', 'poplib', 'smtplib', 'turtle', 'turtledemo',
+        'pytest', 'IPython', 'jupyter', 'notebook',
+        'numpy.testing', 'numpy.f2py', 'numpy.distutils',
+        'rapidocr.inference_engine.pytorch',
+        'rapidocr.inference_engine.paddle',
+        'rapidocr.inference_engine.openvino',
+        'rapidocr.inference_engine.tensorrt',
+        'rapidocr.inference_engine.mnn',
+        'PyQt6.QtQml', 'PyQt6.QtQuick', 'PyQt6.QtMultimedia', 'PyQt6.QtMultimediaWidgets',
+        'PyQt6.QtSql', 'PyQt6.QtTest', 'PyQt6.QtBluetooth', 'PyQt6.QtDesigner', 'PyQt6.QtHelp',
         'PyQt6.QtOpenGL', 'PyQt6.QtOpenGLWidgets', 'PyQt6.QtPrintSupport',
         'PyQt6.QtSvg', 'PyQt6.QtNetwork', 'PyQt6.QtDBus', 'PyQt6.QtPdf',
+        'PyQt6.QtWebEngineCore', 'PyQt6.QtWebEngineWidgets', 'PyQt6.QtCharts',
+        'PyQt6.QtWebSockets', 'PyQt6.QtWebChannel', 'PyQt6.QtSerialPort',
+        'PyQt6.QtNfc', 'PyQt6.QtPositioning', 'PyQt6.QtSensors', 'PyQt6.QtXml',
+        'PyQt6.QtRemoteObjects',
     ],
     noarchive=False,
     optimize=1,
 )
 
-# Strip ~70+ MB of unused DLLs & codecs (FFmpeg video, software OpenGL, AVIF/WebP, Qt translations)
+# Strip unused DLLs, Qt plugins & codecs (keep tcl/tk for Splash, qwindows/qico, ONNX, VC++ DLLs)
 _DROP_SUBSTRS = (
     'opencv_videoio_ffmpeg',
     'opengl32sw.dll',
@@ -157,9 +182,25 @@ _DROP_SUBSTRS = (
     'qt6opengl',
     'qt6dbus',
     'qt6virtualkeyboard',
+    'qtiff.dll',
+    'qjpeg.dll',
+    'qwebp.dll',
+    'qsvgicon.dll',
+    'qsvg.dll',
+    'qgif.dll',
+    'qtga.dll',
+    'qicns.dll',
+    'qwbmp.dll',
+    'qtuiotouchplugin.dll',
+    'qminimal.dll',
+    'qoffscreen.dll',
     '_avif',
     '_webp',
     '_imagingtk',
+    '_imagingcms',
+    '_imagingmath',
+    '_imagingmorph',
+    '_multiarray_tests',
 )
 a.binaries = [b for b in a.binaries if not any(k in b[0].lower() for k in _DROP_SUBSTRS)]
 a.datas = [

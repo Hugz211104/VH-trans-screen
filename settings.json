@@ -18,6 +18,8 @@
   "text_mask_diff": true,
   "min_text_length": 2,
   "change_threshold": 1.6,
+  "low_spec_mode": false,
+  "adaptive_idle_poll": true,
   "provider": "google_free",
   "hybrid_fast_preview": true,
   "tiered_routing": true,
